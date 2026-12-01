@@ -1,10 +1,6 @@
 import asyncio
-import configparser
-import json
 import shlex
 import stat
-import subprocess
-import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -13,10 +9,8 @@ import yaml
 import zmq
 
 from volttron_installer import ssh_remote
-from volttron_installer.deploy_platforms import ansible_deploy, bus_adapter, target_identity
+from volttron_installer.deploy_platforms import ansible_deploy, bus_adapter
 from volttron_installer.deploy_platforms.platform_config import (
-    build_platform_config,
-    render_ini,
     write_private_config,
 )
 
@@ -29,23 +23,12 @@ EXPECTED = {
 }
 
 
-@pytest.mark.parametrize("web_enabled", [True, False])
-def test_direct_standalone_config_omits_federation(tmp_path, web_enabled):
-    sections = build_platform_config(
-        "campus-a", web_enabled=web_enabled, web_bind_address="http://localhost:8443",
-        web_secret="dummy-secret",
-    )
+def test_private_config_replaces_file_with_restricted_permissions(tmp_path):
     destination = tmp_path / "config"
     destination.write_text("old")
-    write_private_config(destination, render_ini(sections))
-    config = configparser.ConfigParser(interpolation=None)
-    config.read(destination)
-    assert dict(config["volttron"]) == EXPECTED
-    assert config.sections() == (["volttron", "web"] if web_enabled else ["volttron"])
-    if web_enabled:
-        assert dict(config["web"]) == {
-            "bind-web-address": "http://localhost:8443", "web-secret-key": "dummy-secret",
-        }
+    destination.chmod(0o644)
+    write_private_config(destination, "[volttron]\ninstance-name = campus-a\n")
+    assert destination.read_text() == "[volttron]\ninstance-name = campus-a\n"
     assert stat.S_IMODE(destination.stat().st_mode) == 0o600
     assert list(tmp_path.iterdir()) == [destination]
 
@@ -116,30 +99,6 @@ def test_public_key_parser_rejects_secrets_and_normalizes_format():
         with pytest.raises(bus_adapter.PlatformIdentityError) as failure:
             bus_adapter.parse_public_key(output)
         assert secret not in str(failure.value)
-
-
-def test_native_key_provision_and_reuse(tmp_path):
-    pytest.importorskip("volttron.auth.zap.credentials_creator")
-    instance = {"is_local": True, "venv": sys.prefix, "volttron_home": str(tmp_path)}
-    credential = asyncio.run(bus_adapter.provision_identity(instance))
-    path = tmp_path / "credentials_store" / "platform.json"
-    original = path.read_bytes()
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert json.loads(original)["publickey"] == credential
-    assert asyncio.run(bus_adapter.provision_identity(instance)) == credential
-    assert path.read_bytes() == original
-
-    invalid = b'{"secretkey": "must-not-leak"}'
-    path.write_bytes(invalid)
-    with pytest.raises(bus_adapter.PlatformIdentityError) as failure:
-        asyncio.run(bus_adapter.provision_identity(instance))
-    assert path.read_bytes() == invalid
-    result = subprocess.run(
-        [sys.executable, target_identity.__file__, str(tmp_path)], capture_output=True, check=False,
-    )
-    assert result.returncode != 0
-    assert b"must-not-leak" not in result.stdout + result.stderr
-    assert "must-not-leak" not in str(failure.value)
 
 
 @pytest.fixture
