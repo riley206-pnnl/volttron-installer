@@ -40,9 +40,11 @@ async def _access_token(instance: dict, client: httpx.AsyncClient) -> str:
     return token
 
 
-def _config_store_rpc_url(instance: dict, method_name: str) -> str:
+def _configs_url(instance: dict, agent_identity: str, config_name: str | None = None) -> str:
     platform = quote(instance.get("name", ""), safe="")
-    return f"{_base_url(instance)}/vui/platforms/{platform}/agents/platform.config_store/rpc/{quote(method_name, safe='')}"
+    agent = quote(agent_identity, safe="")
+    url = f"{_base_url(instance)}/vui/platforms/{platform}/agents/{agent}/configs"
+    return f"{url}/{quote(config_name, safe='')}" if config_name is not None else url
 
 
 def _packaged_configs_url(instance: dict) -> str:
@@ -62,10 +64,9 @@ def _raise_for_api_error(response: httpx.Response, action: str) -> None:
 
 
 async def _list_configs(client: httpx.AsyncClient, instance: dict, agent_identity: str, token: str) -> list[str]:
-    response = await client.post(
-        _config_store_rpc_url(instance, "list_configs"),
+    response = await client.get(
+        _configs_url(instance, agent_identity),
         headers={"Authorization": f"BEARER {token}"},
-        json={"args": [agent_identity]},
     )
     _raise_for_api_error(response, "List configs")
     try:
@@ -104,26 +105,12 @@ async def list_packaged_configs(instance: dict) -> dict:
 async def get_config(instance: dict, agent_identity: str, config_name: str) -> tuple[str, str]:
     async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
         token = await _access_token(instance, client)
-        response = await client.post(
-            _config_store_rpc_url(instance, "get_config"),
-            headers={"Authorization": f"BEARER {token}"},
-            json={"args": [agent_identity, config_name, True]},
+        response = await client.get(
+            _configs_url(instance, agent_identity, config_name),
+            headers={"Authorization": f"BEARER {token}", "Accept": "text/plain"},
         )
         _raise_for_api_error(response, "Get config")
-        raw_content = response.json()
-        metadata_response = await client.post(
-            _config_store_rpc_url(instance, "get_metadata"),
-            headers={"Authorization": f"BEARER {token}"},
-            json={"args": [agent_identity, config_name]},
-        )
-        content_type = "application/json"
-        if metadata_response.status_code < 400:
-            metadata = metadata_response.json()
-            config_type = metadata.get("type") if isinstance(metadata, dict) else None
-            content_type = _CONFIG_MIME.get(config_type, content_type)
-        if isinstance(raw_content, (dict, list)):
-            return json.dumps(raw_content, indent=2), content_type
-        return str(raw_content), content_type
+        return response.text, _CONFIG_MIME.get(response.headers.get("Config-Type"), "text/plain")
 
 
 async def save_config(
@@ -152,43 +139,46 @@ async def save_config(
     lock = _write_locks.get(key)
     if lock is None:
         _write_locks[key] = lock = asyncio.Lock()
-    # set_config is an upsert; the API has no atomic create-if-absent operation.
-    # Serialize the check and write across saves in this installer process.
+    # Keep case-insensitive create checks serialized across saves in this process.
     async with lock, httpx.AsyncClient(verify=False, timeout=10.0) as client:
         token = await _access_token(instance, client)
         if not overwrite:
             names = await _list_configs(client, instance, agent_identity, token)
             if any(name.lower() == config_name.lower() for name in names):
                 raise ConfigStoreError(f"Config {config_name!r} already exists. Select it to make changes.")
-        response = await client.post(
-            _config_store_rpc_url(instance, "set_config"),
-            headers={"Authorization": f"BEARER {token}"},
-            json={"args": [agent_identity, config_name, content, config_type]},
-        )
+        headers = {"Authorization": f"BEARER {token}", "Content-Type": content_type}
+        if overwrite:
+            response = await client.put(
+                _configs_url(instance, agent_identity, config_name),
+                headers=headers,
+                content=content.encode("utf-8"),
+            )
+        else:
+            response = await client.post(
+                _configs_url(instance, agent_identity),
+                params={"config-name": config_name},
+                headers=headers,
+                content=content.encode("utf-8"),
+            )
         _raise_for_api_error(response, "Save config")
 
 
 async def delete_config(instance: dict, agent_identity: str, config_name: str) -> None:
     async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
         token = await _access_token(instance, client)
-        response = await client.post(
-            _config_store_rpc_url(instance, "delete_config"),
+        response = await client.delete(
+            _configs_url(instance, agent_identity, config_name),
             headers={"Authorization": f"BEARER {token}"},
-            json={"args": [agent_identity, config_name]},
         )
         _raise_for_api_error(response, "Delete config")
 
 
 async def delete_all_configs(instance: dict, agent_identity: str) -> None:
-    for config_name in await list_configs(instance, agent_identity):
-        await delete_config(instance, agent_identity, config_name)
-
     async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
         token = await _access_token(instance, client)
-        response = await client.post(
-            _config_store_rpc_url(instance, "delete_store"),
+        response = await client.delete(
+            _configs_url(instance, agent_identity),
+            params={"all": "true"},
             headers={"Authorization": f"BEARER {token}"},
-            json={"args": [agent_identity]},
         )
-        if response.status_code not in {204, 400, 404}:
-            _raise_for_api_error(response, "Delete config store")
+        _raise_for_api_error(response, "Delete config store")
