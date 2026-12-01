@@ -146,9 +146,9 @@ Remote management actions such as agent install, library install, log tail, and 
 
 On an installer-managed platform with the web API enabled, install the Platform Driver
 agent and any protocol libraries you need from **Installed Agents** and **Installed Libraries**.
-Open **Manage Drivers** to add or edit a device under `devices/<campus>/<building>/<unit>`.
-Reuse an existing CSV point registry or create one when saving the device. Removing a
-device leaves its registry in the config store, since other devices may share it.
+Open the Platform Driver agent's **Config Store** to edit device configurations under
+`devices/<campus>/<building>/<unit>` and manage their CSV point registries. Keep any
+registry still referenced by another device.
 
 ### Import a running platform
 
